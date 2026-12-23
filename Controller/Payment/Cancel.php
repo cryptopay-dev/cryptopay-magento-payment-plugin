@@ -22,9 +22,23 @@ class Cancel extends Action {
 
     public function execute()
     {
+        $orderId = (int) $this->_request->getParam('order_id');
+        if ($orderId && $this->orderManager->lock($orderId)) {
+            try {
+                $this->cancelOrder($orderId);
+            } finally {
+                $this->orderManager->unlock($orderId);
+            }
+        }
+
+        $this->_redirect('checkout/cart');
+    }
+
+    private function cancelOrder($orderId)
+    {
         // Only the order placed in this browser session can be cancelled
         $order = $this->checkoutSession->getLastRealOrder();
-        $isOwnOrder = (int) $order->getId() === (int) $this->_request->getParam('order_id');
+        $isOwnOrder = (int) $order->getId() === $orderId;
 
         if ($isOwnOrder && $this->orderManager->isCryptopayOrder($order) && !$this->orderManager->isPaid($order)) {
             if ($this->orderManager->isPending($order)) {
@@ -32,7 +46,5 @@ class Cancel extends Action {
             }
             $this->checkoutSession->restoreQuote();
         }
-
-        $this->_redirect('checkout/cart');
     }
 }

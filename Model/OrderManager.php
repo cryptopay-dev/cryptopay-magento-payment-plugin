@@ -5,6 +5,7 @@ namespace Cryptopay\PaymentGateway\Model;
 use Cryptopay\PaymentGateway\Model\Payment\Cryptopaymethod;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\Encryption\EncryptorInterface;
+use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Sales\Model\Order;
 use Magento\Store\Model\ScopeInterface;
 
@@ -24,24 +25,52 @@ class OrderManager
     const CUSTOM_ID_KEY = 'cryptopay_custom_id';
     const PAID_KEY = 'cryptopay_paid';
 
+    const LOCK_PREFIX = 'cryptopay_order_';
+    const LOCK_TIMEOUT = 10;
+
     /** @var ScopeConfigInterface */
     private $scopeConfig;
 
     /** @var EncryptorInterface */
     private $encryptor;
 
-    public function __construct(ScopeConfigInterface $scopeConfig, EncryptorInterface $encryptor)
-    {
+    /** @var LockManagerInterface */
+    private $lockManager;
+
+    public function __construct(
+        ScopeConfigInterface $scopeConfig,
+        EncryptorInterface $encryptor,
+        LockManagerInterface $lockManager
+    ) {
         $this->scopeConfig = $scopeConfig;
         $this->encryptor = $encryptor;
+        $this->lockManager = $lockManager;
+    }
+
+    /**
+     * Two callbacks may come at the same moment. The order must be read after the lock is taken,
+     * then the second request sees the changes made by the first one.
+     */
+    public function lock($orderId)
+    {
+        return $this->lockManager->lock(self::LOCK_PREFIX . (int) $orderId, self::LOCK_TIMEOUT);
+    }
+
+    public function unlock($orderId)
+    {
+        $this->lockManager->unlock(self::LOCK_PREFIX . (int) $orderId);
     }
 
     /**
      * The secret may still be stored as plain text: set by an environment variable or not encrypted yet
      */
-    public function getCallbackSecret()
+    public function getCallbackSecret($storeId = null)
     {
-        $secret = (string) $this->scopeConfig->getValue(self::CALLBACK_SECRET_PATH, ScopeInterface::SCOPE_STORE);
+        $secret = (string) $this->scopeConfig->getValue(
+            self::CALLBACK_SECRET_PATH,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
 
         return self::isEncrypted($secret) ? (string) $this->encryptor->decrypt($secret) : $secret;
     }

@@ -8,6 +8,7 @@ use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Framework\Webapi\Exception as WebapiException;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Framework\Webapi\Rest\Request;
+use Psr\Log\LoggerInterface;
 
 class UpdateStatusOrder implements UpdateStatusOrderInterface
 {
@@ -21,15 +22,20 @@ class UpdateStatusOrder implements UpdateStatusOrderInterface
     /** @var OrderManager */
     private $_orderManager;
 
+    /** @var LoggerInterface */
+    private $_logger;
+
     public function __construct(
         OrderRepositoryInterface $orderRepository,
         Request                  $request,
-        OrderManager             $orderManager
+        OrderManager             $orderManager,
+        LoggerInterface          $logger
     )
     {
         $this->_orderRepository = $orderRepository;
         $this->_request = $request;
         $this->_orderManager = $orderManager;
+        $this->_logger = $logger;
     }
 
     /**
@@ -41,32 +47,50 @@ class UpdateStatusOrder implements UpdateStatusOrderInterface
     {
         $request = file_get_contents('php://input');
         $signature = $_SERVER['HTTP_X_CRYPTOPAY_SIGNATURE'] ?? '';
-
-        if (!$this->validateWebhook($request, $signature)) {
-            throw new WebapiException(__('Webhook validation failed.'), 0, WebapiException::HTTP_FORBIDDEN);
-        }
+        $body = json_decode($request, true);
+        $orderId = $this->_orderManager->getOrderId($body['data']['custom_id'] ?? null);
+        $isLocked = false;
 
         try {
-            $body = json_decode($request, true);
+            if ($orderId) {
+                $isLocked = $this->_orderManager->lock($orderId);
+                if (!$isLocked) {
+                    throw new \RuntimeException('The order is being updated by another request');
+                }
+            }
+
+            // The order is needed before the check: every store may have its own secret
+            $order = $orderId ? $this->loadOrder($orderId) : null;
+            if (!$this->validateWebhook($request, $signature, $order ? $order->getStoreId() : null)) {
+                throw new WebapiException(__('Webhook validation failed.'), 0, WebapiException::HTTP_FORBIDDEN);
+            }
 
             if (!isset($body['type']) || $body['type'] !== 'Invoice') {
                 return 'It is not Invoice';
             }
 
-            if (!isset($body['data']['custom_id'], $body['data']['status'])) {
+            if (!$order || !isset($body['data']['status']) || !$this->isOwnOrder($order, $body['data']['custom_id'])) {
                 return 'Order not found';
             }
 
-            $data = $body['data'];
-            $order = $this->findOrder($data['custom_id']);
-            if (!$order) {
-                return 'Order not found';
-            }
-
-            return $this->updateOrderStatus($order, $data);
+            return $this->updateOrderStatus($order, $body['data']);
+        } catch (WebapiException $e) {
+            throw $e;
         } catch (\Exception $e) {
+            // The message is not logged: a database error may contain customer data
+            $this->_logger->error(sprintf(
+                'Cryptopay callback error: order %s, %s at %s:%d',
+                $orderId ?: '-',
+                get_class($e),
+                $e->getFile(),
+                $e->getLine()
+            ));
             // Not 200, so that a failed update is visible in the callback history
             throw new WebapiException(__('Webhook receive error.'), 0, WebapiException::HTTP_INTERNAL_ERROR);
+        } finally {
+            if ($isLocked) {
+                $this->_orderManager->unlock($orderId);
+            }
         }
     }
 
@@ -82,7 +106,12 @@ class UpdateStatusOrder implements UpdateStatusOrderInterface
             // A repeated callback must not roll back an order that is already being processed
             if (!$this->_orderManager->isPaid($order)) {
                 $order->getPayment()->setAdditionalInformation(OrderManager::PAID_KEY, true);
-                if (!$this->_orderManager->isProcessed($order)) {
+                if ($order->isCanceled()) {
+                    // Magento cancels unpaid orders itself, the products may already be sold to somebody else
+                    $order->addCommentToStatusHistory(
+                        (string) __('Cryptopay: the order was paid after it had been cancelled, check it manually')
+                    );
+                } elseif (!$this->_orderManager->isProcessed($order)) {
                     $order->setStatus($this->_orderManager->getStatus($order, OrderManager::STATUS_COMPLETED));
                 }
                 $order->save();
@@ -137,15 +166,18 @@ class UpdateStatusOrder implements UpdateStatusOrderInterface
 
     private function setFailedStatus($order)
     {
+        if ($order->isCanceled()) {
+            return;
+        }
         $order->setStatus($this->_orderManager->getStatus($order, OrderManager::STATUS_FAILED))->save();
     }
 
     /**
      * Validate the webhook request
      */
-    private function validateWebhook($body, $signature)
+    private function validateWebhook($body, $signature, $storeId)
     {
-        $callbackSecret = $this->_orderManager->getCallbackSecret();
+        $callbackSecret = $this->_orderManager->getCallbackSecret($storeId);
         if (trim($callbackSecret) === '') {
             return false;
         }
@@ -156,20 +188,18 @@ class UpdateStatusOrder implements UpdateStatusOrderInterface
     /**
      * @return \Magento\Sales\Api\Data\OrderInterface|null
      */
-    private function findOrder($customId)
+    private function loadOrder($orderId)
     {
-        $orderId = $this->_orderManager->getOrderId($customId);
-        if (!$orderId) {
-            return null;
-        }
-
         try {
-            $order = $this->_orderRepository->get($orderId);
+            return $this->_orderRepository->get($orderId);
         } catch (NoSuchEntityException $e) {
             return null;
         }
+    }
 
+    private function isOwnOrder($order, $customId)
+    {
         return $this->_orderManager->isCryptopayOrder($order)
-            && $this->_orderManager->isCustomIdValid($order, $customId) ? $order : null;
+            && $this->_orderManager->isCustomIdValid($order, $customId);
     }
 }
